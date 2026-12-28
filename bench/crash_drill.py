@@ -74,7 +74,8 @@ def drill(name, client_port, engine_port):
     for outcome, _ in results:
         outcomes[outcome] = outcomes.get(outcome, 0) + 1
     answered = [seconds for outcome, seconds in results if outcome == "ok"]
-    print(f"{name}: {len(answered)}/{len(results)} answered, slowest {max(answered):.1f} s, {outcomes}", flush=True)
+    print(f"{name}: {len(answered)}/{len(results)} answered, slowest {max(answered, default=0):.1f} s, {outcomes}",
+          flush=True)
 
 
 def main():

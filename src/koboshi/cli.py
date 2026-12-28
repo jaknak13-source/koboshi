@@ -8,6 +8,7 @@ import logging.handlers
 import os
 import re
 import resource
+import shlex
 import shutil
 import signal
 import socket
@@ -146,7 +147,7 @@ def serve(options: argparse.Namespace, command: list[str], engine_port: int, key
     cache = Cache(data / "cache", options.cache_mb * 1_000_000) if options.cache else None
     try:
         server = Server(options.host, options.port, engine, api_key=key, cache=cache, wait=options.wait,
-                        max_body=options.max_request_mb << 20)
+                        resend=options.resend, max_body=options.max_request_mb << 20)
     except OSError as error:
         fail(f"cannot listen on {options.host}:{options.port}: {error.strerror}")
     if not engine.claim():
@@ -213,9 +214,14 @@ def install(options: argparse.Namespace, raw: list[str]) -> int:
     for path in launchd.guarded_paths(arguments):
         print(f"warning: {path} is in a folder macOS protects; the service may be denied access to it",
               file=sys.stderr)
+    check = ["koboshi", "status", "--port", str(options.port)]
+    if options.host != "127.0.0.1":
+        check += ["--host", options.host]
+    if options.api_key_file:
+        check += ["--api-key-file", str(options.api_key_file)]
     installed = launchd.install(options.name, arguments, options.data_dir)
     print(f"installed {installed}\nlog: {options.log_file or options.data_dir / (options.name + '.log')}\n"
-          f"check: koboshi status --port {options.port}")
+          f"check: {shlex.join(check)}")
     return 0
 
 
@@ -228,7 +234,7 @@ def uninstall(options: argparse.Namespace) -> int:
 def call(options: argparse.Namespace, method: str, path: str, body: Any = None) -> tuple[int, Any]:
     key = read_key(options.api_key_file)
     headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {key}"} if key else {})}
-    connection = http.client.HTTPConnection("127.0.0.1", options.port, timeout=900)
+    connection = http.client.HTTPConnection(options.host, options.port, timeout=900)
     try:
         connection.request(method, path, json.dumps(body) if body else None, headers)
         response = connection.getresponse()
@@ -246,6 +252,11 @@ def status(options: argparse.Namespace) -> int:
     return 0 if code == 200 and value["engine"]["ready"] else 1
 
 
+def on_this_machine(host: str, port: int) -> bool:
+    with socket.create_connection((host, port), timeout=10) as connection:
+        return bool(connection.getsockname()[0] == connection.getpeername()[0])
+
+
 def drill(options: argparse.Namespace) -> int:
     """Kill the engine and show that the next request still gets its answer."""
     def ask() -> tuple[int, float]:
@@ -257,6 +268,8 @@ def drill(options: argparse.Namespace) -> int:
     if code != 200 or not models.get("data"):
         print(f"koboshi: the engine lists no model (HTTP {code})", file=sys.stderr)
         return 1
+    if not on_this_machine(options.host, options.port):
+        fail("drill kills the engine by its process id, so run it on the machine koboshi runs on")
     request = {"model": models["data"][0]["id"], "max_tokens": 16,
                "messages": [{"role": "user", "content": "Count from one to five."}]}
     code, seconds = ask()
@@ -278,15 +291,17 @@ def parser() -> argparse.ArgumentParser:
 
     client = argparse.ArgumentParser(add_help=False)
     client.add_argument("--port", type=int, default=8000, help="port clients use (default 8000)")
+    client.add_argument("--host", default="127.0.0.1", help="address koboshi listens on (default 127.0.0.1)")
     client.add_argument("--api-key-file", type=Path, metavar="FILE", help="file with the API key, mode 600")
 
     server = argparse.ArgumentParser(add_help=False, parents=[client])
-    server.add_argument("--host", default="127.0.0.1", help="address to listen on (default 127.0.0.1)")
     server.add_argument("--engine-port", type=int, help="port of the engine itself (default: --port + 1)")
     server.add_argument("--health-path", metavar="PATH",
                         help="engine path that answers 200 when it is ready (default: found automatically)")
     server.add_argument("--wait", type=float, default=600, metavar="S",
                         help="how long a request waits for the engine (default 600)")
+    server.add_argument("--resend", type=int, default=2, metavar="N",
+                        help="how often to send a request again when the engine dies before answering it (default 2)")
     server.add_argument("--start-timeout", type=float, default=3600, metavar="S",
                         help="restart an engine that is not ready after this long; 0: never (default 3600)")
     server.add_argument("--stall-timeout", type=float, default=1800, metavar="S",

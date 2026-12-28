@@ -8,7 +8,6 @@ import json
 import os
 import signal
 import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
@@ -77,6 +76,12 @@ def stop_group(pgid: int, grace: float, reap: Callable[[], Any] = lambda: None) 
             return
         time.sleep(0.1)
     signal_group(pgid, signal.SIGKILL)
+    end = time.monotonic() + 5
+    while time.monotonic() < end:  # its port and memory are free only once it is gone
+        reap()
+        if not group_alive(pgid):
+            return
+        time.sleep(0.05)
 
 
 class Engine:
@@ -102,13 +107,15 @@ class Engine:
         self._lock = threading.Lock()
         self._inflight = 0
         self._progress = time.monotonic()
+        self._silence = 0.0
 
-    # Called by the proxy for every request it forwards.
+    # Called by the proxy for every generation it forwards. Other requests say nothing about whether the
+    # engine still generates.
 
     def begin(self) -> None:
         with self._lock:
             if self._inflight == 0:
-                self._progress = time.monotonic()
+                self._progress = time.monotonic() - self._silence
             self._inflight += 1
 
     def progress(self) -> None:
@@ -117,6 +124,8 @@ class Engine:
     def end(self) -> None:
         with self._lock:
             self._inflight -= 1
+            if self._inflight == 0:  # clients that give up and come back do not make a hung engine healthy
+                self._silence = time.monotonic() - self._progress
 
     @property
     def inflight(self) -> int:
@@ -169,7 +178,8 @@ class Engine:
                 model = props.get("model_path")
                 if not model:
                     return None
-                facts: Any = [model, props.get("build_info"), props.get("default_generation_settings")]
+                facts: Any = [model, props.get("build_info"), props.get("chat_template"),
+                              props.get("default_generation_settings")]
                 if os.path.isfile(model):
                     info = os.stat(model)
                     facts += [info.st_size, info.st_mtime_ns]
@@ -207,6 +217,8 @@ class Engine:
     def start(self) -> None:
         environment = {k: v for k, v in os.environ.items() if k != "KOBOSHI_API_KEY"}
         self.starts += 1
+        with self._lock:
+            self._progress, self._silence = time.monotonic(), 0.0
         say(f"starting engine (start {self.starts}): {self.command[0]}")
         self.process = subprocess.Popen(self.command, stdin=subprocess.DEVNULL, stdout=self.output,
                                         stderr=self.output, env=environment, start_new_session=True)
@@ -259,6 +271,7 @@ class Engine:
             except Exception as error:  # whatever it is, the engine has to come back
                 reason = f"could not be supervised: {type(error).__name__}: {error}"
             self.ready.clear()
+            self.identity = None
             self.ready_since = None
             self.stop_process()
             if self.stopping.is_set():
@@ -289,7 +302,3 @@ class Engine:
                 "restarts": max(0, self.starts - 1), "requests_in_flight": self._inflight,
                 "ready_seconds": round(time.time() - self.ready_since) if self.ready_since else 0,
                 "last_failure": self.last_failure}
-
-
-if sys.platform == "win32":  # pragma: no cover
-    raise SystemExit("koboshi needs macOS or Linux")

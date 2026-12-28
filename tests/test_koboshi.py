@@ -21,7 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 from koboshi import cache, cli, launchd, proxy
-from koboshi.engine import Engine, group_alive, process_start
+from koboshi.engine import Engine, group_alive, process_start, stop_group
 
 FAKE = Path(__file__).with_name("fake_engine.py")
 KEY = "not-a-real-key-" + "x" * 8
@@ -105,18 +105,18 @@ class Restarts(Stack):
 
     def test_request_the_engine_died_on_is_sent_again(self):
         self.launch()
-        response, body = self.ask("crash once")
+        response, body = self.ask("crash twice")
         self.assertEqual(response.status, 200)
-        self.assertEqual(json.loads(body)["text"], "crash once é")
-        self.assertEqual(self.seen(), ["crash once"] * 2)
+        self.assertEqual(json.loads(body)["text"], "crash twice é")
+        self.assertEqual(self.seen(), ["crash twice"] * 3)
 
-    def test_request_that_kills_the_engine_twice_is_given_up(self):
+    def test_request_that_keeps_killing_the_engine_is_given_up(self):
         self.launch()
         response, body = self.ask("crash always")
         self.assertEqual(response.status, 503)
         self.assertEqual(response.getheader("x-should-retry"), "false")
         self.assertEqual(json.loads(body)["error"]["type"], "engine_unavailable")
-        self.assertEqual(self.seen(), ["crash always"] * 2)
+        self.assertEqual(self.seen(), ["crash always"] * 3)
         self.assertEqual(self.ask("next")[0].status, 200)
 
     def test_broken_stream_ends_with_an_error_event(self):
@@ -131,6 +131,11 @@ class Restarts(Stack):
     def test_broken_stream_without_v1_in_its_path_ends_with_an_error_event(self):
         self.launch()
         _, body = self.ask("die mid-stream", stream=True, path="/chat/completions")
+        self.assertIn(b'"engine_unavailable"', body)
+
+    def test_stream_an_engine_ends_early_when_stopped_gets_an_error_event(self):
+        self.launch({"stall_timeout": 1, "stop_timeout": 10}, settings={"polite": "1"})
+        _, body = self.ask("polite", stream=True)
         self.assertIn(b'"engine_unavailable"', body)
 
     def test_broken_anthropic_stream_ends_with_its_error_event(self):
@@ -173,6 +178,46 @@ class Hangs(Stack):
     def test_time_in_a_hung_engine_does_not_count_as_waiting(self):
         self.launch({"stall_timeout": 9}, wait=8)
         self.assertEqual(self.ask("hang")[0].status, 200)
+
+    def test_other_requests_do_not_hide_a_hung_engine(self):
+        self.launch({"stall_timeout": 2})
+        with ThreadPoolExecutor(1) as pool:
+            hung = pool.submit(self.ask, "hang")
+            while not hung.done():
+                self.request("GET", "/v1/models")
+                time.sleep(0.1)
+                if self.engine.starts > 1:
+                    break
+            self.assertEqual(hung.result()[0].status, 200)
+        self.assertIn("produced nothing", self.engine.last_failure)
+
+    def test_clients_that_give_up_do_not_hide_a_hung_engine(self):
+        self.launch({"stall_timeout": 4})
+        self.assertTrue(self.engine.ready.wait(30))
+        body = json.dumps({"messages": [{"content": "hang until restart"}]})
+
+        def impatient():
+            client = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=1.5)
+            try:
+                client.request("POST", "/v1/chat/completions", body)
+                client.getresponse()
+            except OSError:
+                pass
+            client.close()
+            time.sleep(1)  # until the proxy has noticed that nobody waits
+            return self.engine.starts > 1
+
+        self.assertTrue(eventually(impatient))
+
+    def test_requests_a_full_engine_did_not_accept_are_not_lost(self):
+        self.launch(settings={"one_thread": "1", "pieces": "20", "pause": "0.2"})
+        self.assertTrue(self.engine.ready.wait(30))
+        with ThreadPoolExecutor(14) as pool:
+            busy = pool.submit(self.ask, "busy", stream=True)
+            self.assertTrue(eventually(lambda: self.seen() == ["busy"]))
+            others = [pool.submit(self.ask, f"request {i}") for i in range(13)]
+            self.assertEqual([r.result()[0].status for r in (busy, *others)], [200] * 14)
+        self.assertEqual((self.engine.starts, len(self.seen())), (1, 14))
 
     def test_busy_engine_with_one_thread_is_left_alone(self):
         self.launch(settings={"one_thread": "1", "pieces": "40", "pause": "0.2"})
@@ -225,6 +270,15 @@ class Hangs(Stack):
             engine.pid_file.write_text(json.dumps({"pid": child.pid, "started": process_start(child.pid)}))
             engine.stop_leftover()
             self.assertTrue(eventually(lambda: child.poll() is not None, 5))
+
+    def test_a_killed_engine_is_gone_when_stopping_returns(self):
+        child = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(15, signal.SIG_IGN); "
+                                  "print(1, flush=True); time.sleep(60)"],
+                                 stdout=subprocess.PIPE, start_new_session=True)
+        with child.stdout:
+            child.stdout.readline()
+            stop_group(child.pid, 0.2, child.poll)
+        self.assertFalse(group_alive(child.pid))
 
 
 class Clients(Stack):
@@ -416,14 +470,37 @@ class ResponseCache(Stack):
             self.ask("no identity", temperature=0)
         self.assertEqual(len(self.seen()), 6)
 
-    def test_another_model_does_not_replay_answers(self):
-        self.launch(use_cache=True, settings={"model": "one"})
+    def change_and_restart(self, setting, value):
+        """Ask, change the engine, restart it and ask again while it still loads."""
+        self.launch(use_cache=True, settings={"model": "one", "template": "old"})
+        self.assertTrue(self.engine.ready.wait(30))
         self.ask("question", temperature=0)
-        (self.dir / "model").write_text("two")
+        self.assertTrue(eventually(lambda: self.stored() == 1))
+        (self.dir / setting).write_text(value)
+        (self.dir / "load_seconds").write_text("1")
         os.kill(self.engine.process.pid, signal.SIGKILL)
-        self.assertTrue(eventually(lambda: self.engine.starts == 2 and self.engine.ready.is_set()))
+        self.assertTrue(eventually(lambda: not self.engine.ready.is_set()))
+        for _ in ("while it loads", "afterwards"):
+            self.assertIsNone(self.ask("question", temperature=0)[0].getheader("X-Koboshi-Cache"))
+
+    def test_old_model_is_not_replayed(self):
+        self.change_and_restart("model", "two")
+
+    def test_old_chat_template_is_not_replayed(self):
+        self.change_and_restart("template", "new")
+
+    def test_web_pages_are_never_answered_from_the_cache(self):
+        self.launch(use_cache=True, settings={"model": "one"})
+        self.assertTrue(self.engine.ready.wait(30))
         self.ask("question", temperature=0)
-        self.assertEqual(self.seen(), ["question"] * 2)
+        self.assertTrue(eventually(lambda: self.stored() == 1))
+        response, _ = self.ask("question", {"Origin": "http://localhost:3000"}, temperature=0)
+        self.assertIsNone(response.getheader("X-Koboshi-Cache"))
+
+    def test_absurdly_nested_request_is_left_to_the_engine(self):
+        self.launch(use_cache=True, settings={"model": "one"})
+        self.assertTrue(self.engine.ready.wait(30))
+        self.assertEqual(self.server.lookup_key("/v1/messages", b"[" * 200_000), (None, False))
 
     def test_damaged_entry_is_asked_for_again(self):
         self.launch(use_cache=True, settings={"model": "one"})
@@ -558,6 +635,20 @@ class CommandLine(unittest.TestCase):
         self.assertIn("cannot listen", self.log.read_text())
         self.assertEqual(self.run_server(port=70000).wait(20), 1)
         self.assertIn("OverflowError", self.log.read_text())
+
+    def test_drill_never_kills_by_the_process_id_of_another_machine(self):
+        victim = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(victim.wait)
+        self.addCleanup(victim.kill)
+        answers = {"/v1/models": {"data": [{"id": "m"}]}, "/v1/chat/completions": {}}
+
+        def call(options, method, path, body=None):
+            return 200, answers.get(path, {"engine": {"pid": victim.pid}})
+
+        with mock.patch.multiple(cli, call=call, on_this_machine=lambda host, port: False), \
+                mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            cli.main(["drill", "--host", "192.0.2.1"])
+        self.assertIsNone(victim.poll())
 
     def test_misspelled_option_is_refused_at_install(self):
         with self.assertRaises(SystemExit), mock.patch("sys.stderr"):

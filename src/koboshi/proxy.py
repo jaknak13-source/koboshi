@@ -1,5 +1,5 @@
 """The client-facing HTTP server. It stays up while the engine restarts: requests wait for the engine,
-and a request whose engine died before the first answer byte is sent again."""
+and a request whose engine died before the first answer byte is sent again, a limited number of times."""
 from __future__ import annotations
 
 import contextlib
@@ -89,24 +89,34 @@ class Exchange:
     """One request on its way through the engine. A watcher closes the engine connection as soon as the
     client leaves, so an abandoned request does not keep generating."""
 
-    def __init__(self, engine: Engine, client: socket.socket) -> None:
-        self.engine, self.client = engine, client
+    def __init__(self, engine: Engine, client: socket.socket, generates: bool) -> None:
+        self.engine, self.client, self.generates = engine, client, generates
         self.connection = http.client.HTTPConnection("127.0.0.1", engine.port)
-        self.client_gone = False
+        self.client_gone = self.connected = False
         self._done = threading.Event()
 
     def send(self, method: str, path: str, body: bytes, headers: dict[str, str]) -> http.client.HTTPResponse:
         self.connection.connect()
-        self.engine.begin()
+        self.connected = True
+        if self.generates:
+            self.engine.begin()
         try:
             threading.Thread(target=self._watch, args=(self.connection.sock,), daemon=True).start()
         except RuntimeError:  # out of threads
-            self.engine.end()
+            self._end()
             raise
         self.connection.request(method, path, body=body or None, headers=headers)
         response = self.connection.getresponse()
-        self.engine.progress()
+        self.progress()
         return response
+
+    def progress(self) -> None:
+        if self.generates:
+            self.engine.progress()
+
+    def _end(self) -> None:
+        if self.generates:
+            self.engine.end()
 
     def _watch(self, upstream: socket.socket) -> None:
         try:
@@ -120,7 +130,7 @@ class Exchange:
                     return
         finally:
             self._done.wait()
-            self.engine.end()
+            self._end()
 
     def close(self) -> None:
         self._done.set()
@@ -281,7 +291,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.forward_counted(body)
 
     def forward_counted(self, body: bytes) -> None:
-        key, stream = self.server.lookup_key(self.path, body) if self.command == "POST" else (None, False)
+        # Answers to web pages carry CORS headers for that page, which the cache does not keep.
+        cacheable = self.command == "POST" and "Origin" not in self.headers
+        key, stream = self.server.lookup_key(self.path, body) if cacheable else (None, False)
         if key and self.server.cache:
             stored = replayed = None
             try:
@@ -323,7 +335,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def ask(self, body: bytes) -> tuple[Exchange, http.client.HTTPResponse]:
         """The engine's response to this request, waiting while the engine restarts. A request the engine
-        died on is sent once more, then given up: it may be what kills the engine."""
+        died on is sent again up to `resend` times, then given up: it may be what kills the engine."""
         engine = self.server.engine
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_BY_HOP}
         headers["X-Request-Id"] = self.request_id
@@ -332,7 +344,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         while True:
             self.wait_for_engine(deadline)
             starts = engine.starts
-            exchange = Exchange(engine, self.connection)
+            exchange = Exchange(engine, self.connection, self.command in ("POST", "PUT", "PATCH"))
             try:
                 response = exchange.send(self.command, self.path, body, headers)
                 # Read before anything goes to the client, so that an engine that dies here is retried:
@@ -341,19 +353,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.head = response.read1(65536) if streamed else response.read()
                 if streamed and not self.head:
                     raise ConnectionResetError("empty stream")
-                engine.progress()
+                exchange.progress()
                 return exchange, response
-            except ConnectionRefusedError:
-                exchange.close()  # the engine never saw the request
-                if time.monotonic() >= deadline:
-                    raise EngineUnavailable("the engine does not accept connections") from None
             except ENGINE_ERRORS as error:
                 exchange.close()
-                if exchange.client_gone:
+                if exchange.client_gone or disconnected(self.connection):
                     raise ClientGone from None
+                if not exchange.connected:  # it is restarting or its queue is full; it never saw the request
+                    if time.monotonic() >= deadline:
+                        raise EngineUnavailable("the engine does not accept connections") from None
+                    time.sleep(0.2)
+                    continue
                 sent += 1
-                if sent > 1:
-                    raise EngineUnavailable("the engine stopped twice while answering this request",
+                if sent > self.server.resend:
+                    raise EngineUnavailable(f"the engine stopped {sent} times while answering this request",
                                             retry=False) from error
                 deadline = time.monotonic() + self.server.wait  # the time it ran is not time it waited
                 self.server.count("resent")
@@ -390,10 +403,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(self.head)
         try:
             for chunk in self.chunks(response):
-                exchange.engine.progress()
+                exchange.progress()
                 self.wfile.write(chunk)
                 chunks.append(chunk)
-            if self.cut_short(exchange.engine, starts, b"".join(chunks[-3:])):
+            # A chunked stream that breaks off has already raised an error, but an engine that is told to stop
+            # may end it properly. Streams of other routes have no terminal event that could be missing.
+            known = self.path.split("?")[0] in PATHS
+            if (known or not response.chunked) and self.cut_short(exchange.engine, starts, b"".join(chunks[-3:])):
                 raise EngineUnavailable("stream ended early")
         except EngineUnavailable:
             if exchange.client_gone:
@@ -441,11 +457,13 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     request_queue_size = 128
 
     def __init__(self, host: str, port: int, engine: Engine, *, api_key: Optional[str] = None,
-                 cache: Optional[Cache] = None, wait: float = 600, max_body: int = 128 << 20) -> None:
+                 cache: Optional[Cache] = None, wait: float = 600, resend: int = 2,
+                 max_body: int = 128 << 20) -> None:
         if ":" in host:
             self.address_family = socket.AF_INET6
         super().__init__((host, port), Handler)
         self.engine, self.api_key, self.cache, self.wait, self.max_body = engine, api_key, cache, wait, max_body
+        self.resend = resend
         self.shedding = False
         self.started = time.time()
         self._counts = dict.fromkeys(("requests", "waited", "resent", "failed", "broken_streams", "client_gone",
@@ -487,7 +505,7 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
             return None, False
         try:
             body = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             return None, False
         if not deterministic(body):
             return None, False

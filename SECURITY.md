@@ -4,7 +4,7 @@
 
 Use "Report a vulnerability" on the Security tab of this repository. Please do not open a public issue.
 
-## What koboshi protects
+## What Koboshi protects
 
 - It listens on 127.0.0.1 by default and refuses any other address without an API key of at least 16
   characters.
@@ -16,7 +16,7 @@ Use "Report a vulnerability" on the Security tab of this repository. Please do n
 - The key comes from a file with mode 600 or from `KOBOSHI_API_KEY`. It never appears on a command
   line, in the launchd file or in the log, and the variable is not passed to the engine.
 - The log has one line per request with method, path, status and time. Prompts and answers are not
-  logged by koboshi. The engine's own output goes to the same log, so check what your engine prints.
+  logged by Koboshi. The engine's own output goes to the same log, so check what your engine prints.
 - The response cache is off by default. When on, files are readable by your user only and not encrypted.
 
 ## What it does not do

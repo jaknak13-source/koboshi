@@ -1,6 +1,6 @@
 # Contributing
 
-Bug reports are most useful with the koboshi version, the engine and its version, the command, and
+Bug reports are most useful with the Koboshi version, the engine and its version, the command, and
 the part of the log around the failure. Remove prompts and keys first.
 
 For a change:

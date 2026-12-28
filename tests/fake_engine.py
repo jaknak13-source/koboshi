@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
@@ -42,7 +43,8 @@ class Handler(BaseHTTPRequestHandler):
             sick = loading or setting("sick")
             return self.reply(503 if sick else 200, {"status": "loading" if sick else "ok"})
         if self.path == "/props" and setting("model"):
-            return self.reply(200, {"model_path": setting("model"), "build_info": "fake"})
+            return self.reply(200, {"model_path": setting("model"), "build_info": "fake",
+                                    "chat_template": setting("template")})
         if self.path == "/v1/models":
             return self.reply(200, {"data": [{"id": "fake"}]})
         self.reply(404, {})
@@ -60,9 +62,9 @@ class Handler(BaseHTTPRequestHandler):
         if time.monotonic() - BORN < float(setting("load_seconds", "0")):
             return self.reply(503, {"error": "Loading model"})
         times = (DIR / "seen").read_text().split("\n").count(prompt)
-        if prompt == "crash always" or (prompt == "crash once" and times == 1):
+        if prompt == "crash always" or (prompt == "crash twice" and times <= 2):
             die()
-        if prompt == "hang" and times == 1:
+        if (prompt == "hang" and times == 1) or (prompt == "hang until restart" and self.server.first):
             time.sleep(600)
         if prompt == "slow":
             for _ in range(100):
@@ -77,7 +79,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")
+        chunked = prompt == "polite"
+        if chunked:
+            self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
+        if chunked:  # one event, then a proper end without [DONE] when told to stop
+            event = b'data: {"n": 0}\n\n'
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(event), event))
+            while not stopping.wait(0.05):
+                pass
+            self.wfile.write(b"0\r\n\r\n")
+            os._exit(0)
         for index in range(int(setting("pieces", "3"))):
             time.sleep(float(setting("pause", "0")))
             self.wfile.write(b"data: " + json.dumps({**answer, "n": index}).encode() + b"\n\n")
@@ -93,6 +105,9 @@ class Handler(BaseHTTPRequestHandler):
         return bool(select.select([self.connection], [], [], 0)[0])
 
 
+stopping = threading.Event()
+if setting("polite"):
+    signal.signal(signal.SIGTERM, lambda *_: stopping.set())
 if setting("ignore_sigterm"):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 if setting("child"):
@@ -101,4 +116,7 @@ if setting("child"):
 kind = HTTPServer if setting("one_thread") else ThreadingHTTPServer
 if kind is ThreadingHTTPServer:
     kind.request_queue_size = 64
-kind(("127.0.0.1", PORT), Handler).serve_forever()
+server = kind(("127.0.0.1", PORT), Handler)
+server.first = not (DIR / "ran").exists()
+(DIR / "ran").touch()
+server.serve_forever()
